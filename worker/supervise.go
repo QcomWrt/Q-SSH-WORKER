@@ -53,7 +53,7 @@ func (o SuperviseOptions) withDefaults(cfg *config.Config) SuperviseOptions {
 
 	if o.ReadyTimeout <= 0 {
 		if isSlowDNS {
-			o.ReadyTimeout = 30 * time.Second
+			o.ReadyTimeout = 55 * time.Second
 		} else {
 			o.ReadyTimeout = 20 * time.Second
 		}
@@ -62,7 +62,7 @@ func (o SuperviseOptions) withDefaults(cfg *config.Config) SuperviseOptions {
 		if isSlowDNS {
 			o.ProbeInterval = 15 * time.Second // Jeda longgar untuk SlowDNS
 		} else {
-			o.ProbeInterval = 5 * time.Second  // Jeda cepat untuk TCP biasa
+			o.ProbeInterval = 5 * time.Second // Jeda cepat untuk TCP biasa
 		}
 	}
 	if o.ProbeTimeout <= 0 {

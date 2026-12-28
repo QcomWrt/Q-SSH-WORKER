@@ -71,7 +71,11 @@ func runSession(ctx context.Context, cfg *config.Config) error {
 			return err
 		}
 
-		dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		dialTimeout := 10 * time.Second
+		if useDNS {
+			dialTimeout = 55 * time.Second
+		}
+		dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
 		if useDNS {
 			conn, err = dns.Dial(dialCtx, cfg)
 		} else {

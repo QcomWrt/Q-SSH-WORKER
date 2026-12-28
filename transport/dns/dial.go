@@ -2,6 +2,8 @@ package dns
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -20,13 +22,13 @@ import (
 )
 
 const (
-	smuxKeepAlive = 2 * time.Minute
-	smuxMaxBuffer = 1 * 1024 * 1024
-	watchInterval = 2 * time.Second
+	smuxKeepAlive    = 2 * time.Minute
+	smuxMaxBuffer    = 1 * 1024 * 1024
+	watchInterval    = 2 * time.Second
+	singleAttemptTTL = 25 * time.Second
 )
 
-// Dial membuka sesi SlowDNS: UDP ke resolver, KCP, Noise NK, lalu satu
-// stream smux yang dibungkus sebagai net.Conn.
+// Dial membuka sesi SlowDNS dengan retry otomatis menggunakan ClientID baru jika sesi pertama timeout.
 func Dial(ctx context.Context, cfg *config.Config) (net.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -60,73 +62,124 @@ func Dial(ctx context.Context, cfg *config.Config) (net.Conn, error) {
 		return nil, err
 	}
 
-	remoteAddr, err := net.ResolveUDPAddr("udp", nameserver)
+	networkType := "udp4"
+	remoteAddr, err := net.ResolveUDPAddr("udp4", nameserver)
+	if err != nil {
+		networkType = "udp"
+		remoteAddr, err = net.ResolveUDPAddr("udp", nameserver)
+		if err != nil {
+			logger.SlowDNSResolverError(nameserver, err)
+			return nil, err
+		}
+	}
+
+	var lastErr error
+	for attempt := 1; attempt <= 2; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		attemptCtx, cancel := context.WithTimeout(ctx, singleAttemptTTL)
+		conn, err := dialOnce(attemptCtx, networkType, remoteAddr, nameserver, domain, cfg.DNS.QueryType, pubkey, mtu)
+		cancel()
+
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			break
+		}
+		qdebug.Printf("[SLOWDNS DEBUG] percobaan #%d gagal (%v), mencoba ulang dengan ClientID baru...", attempt, err)
+	}
+
+	logger.SlowDNSError(lastErr)
+	return nil, lastErr
+}
+
+func dialOnce(
+	ctx context.Context,
+	networkType string,
+	remoteAddr *net.UDPAddr,
+	nameserver string,
+	domain dnstt.Name,
+	queryType string,
+	pubkey []byte,
+	mtu int,
+) (net.Conn, error) {
+	udpConn, err := net.ListenUDP(networkType, nil)
 	if err != nil {
 		logger.SlowDNSResolverError(nameserver, err)
 		return nil, err
 	}
 
-	udpConn, err := net.ListenUDP("udp", nil)
-	if err != nil {
-		logger.SlowDNSResolverError(nameserver, err)
-		return nil, err
-	}
+	pconn := NewDNSPacketConn(udpConn, remoteAddr, domain, queryType)
 
-	pconn := NewDNSPacketConn(udpConn, remoteAddr, domain, cfg.DNS.QueryType)
-
-	kcpConn, err := kcp.NewConn2(remoteAddr, nil, 0, 0, pconn)
-	if err != nil {
+	closeAll := func() {
 		pconn.Close()
-		logger.SlowDNSError(fmt.Errorf("membuka KCP: %w", err))
-		return nil, err
+		_ = udpConn.Close()
+	}
+
+	var conv uint32
+	if err := binary.Read(rand.Reader, binary.BigEndian, &conv); err != nil {
+		closeAll()
+		return nil, fmt.Errorf("membuat conv KCP: %w", err)
+	}
+	if conv == 0 {
+		conv = 1
+	}
+
+	kcpConn, err := kcp.NewConn3(conv, remoteAddr, nil, 0, 0, pconn)
+	if err != nil {
+		closeAll()
+		return nil, fmt.Errorf("membuka KCP: %w", err)
 	}
 	if err := configureKCP(kcpConn, mtu); err != nil {
-		kcpConn.Close()
-		pconn.Close()
-		logger.SlowDNSError(err)
+		_ = kcpConn.Close()
+		closeAll()
 		return nil, err
 	}
 
 	stopAbort := context.AfterFunc(ctx, func() {
-		kcpConn.Close()
-		pconn.Close()
+		_ = kcpConn.Close()
+		closeAll()
 	})
 
 	rw, err := noise.NewClient(loggedConn{kcpConn}, pubkey)
 	stillActive := stopAbort()
+	if err != nil {
+		qdebug.Printf("[SLOWDNS DEBUG] noise.NewClient error: %v (stillActive=%v)", err, stillActive)
+	}
 	if !stillActive || err != nil {
-		kcpConn.Close()
-		pconn.Close()
+		_ = kcpConn.Close()
+		closeAll()
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
 		if err == nil {
 			err = errors.New("dial SlowDNS dibatalkan")
 		}
-		logger.SlowDNSError(fmt.Errorf("handshake DNSTT gagal: %w", err))
-		return nil, err
+		return nil, fmt.Errorf("handshake DNSTT gagal: %w", err)
 	}
 
 	smuxCfg := smux.DefaultConfig()
-	smuxCfg.Version = 2
+	smuxCfg.Version = 1 // Wajib v1 agar kompatibel dengan dnstt-server / hc-slowdns
 	smuxCfg.KeepAliveTimeout = smuxKeepAlive
 	smuxCfg.MaxStreamBuffer = smuxMaxBuffer
 
 	sess, err := smux.Client(rw, smuxCfg)
 	if err != nil {
-		kcpConn.Close()
-		pconn.Close()
-		logger.SlowDNSError(fmt.Errorf("membuka smux: %w", err))
-		return nil, err
+		_ = kcpConn.Close()
+		closeAll()
+		return nil, fmt.Errorf("membuka smux: %w", err)
 	}
 
 	stream, err := sess.OpenStream()
 	if err != nil {
-		sess.Close()
-		kcpConn.Close()
-		pconn.Close()
-		logger.SlowDNSError(fmt.Errorf("membuka stream smux: %w", err))
-		return nil, err
+		_ = sess.Close()
+		_ = kcpConn.Close()
+		closeAll()
+		return nil, fmt.Errorf("membuka stream smux: %w", err)
 	}
 
 	go watchClosed("smux", func() bool { return sess.IsClosed() })
@@ -136,18 +189,21 @@ func Dial(ctx context.Context, cfg *config.Config) (net.Conn, error) {
 		sess:    sess,
 		kcpConn: kcpConn,
 		pconn:   pconn,
+		udpConn: udpConn,
 		local:   udpConn.LocalAddr(),
 		remote:  remoteAddr,
 	}, nil
 }
 
-// loggedConn membungkus UDPSession dan mencatat error Read/Write dari KCP (mengabaikan closed pipe biasa).
 type loggedConn struct {
 	*kcp.UDPSession
 }
 
 func (l loggedConn) Read(b []byte) (int, error) {
 	n, err := l.UDPSession.Read(b)
+	if n > 0 {
+		qdebug.Printf("[SLOWDNS DEBUG] KCP berhasil keluarkan data ke Noise: %d bytes", n)
+	}
 	if err != nil && !errors.Is(err, io.ErrClosedPipe) && !strings.Contains(err.Error(), "closed pipe") {
 		qdebug.Printf("[SLOWDNS DEBUG] kcp Read error: %v", err)
 	}
@@ -156,13 +212,15 @@ func (l loggedConn) Read(b []byte) (int, error) {
 
 func (l loggedConn) Write(b []byte) (int, error) {
 	n, err := l.UDPSession.Write(b)
+	if n > 0 {
+		qdebug.Printf("[SLOWDNS DEBUG] Noise kirim ke KCP: %d bytes", n)
+	}
 	if err != nil && !errors.Is(err, io.ErrClosedPipe) && !strings.Contains(err.Error(), "closed pipe") {
 		qdebug.Printf("[SLOWDNS DEBUG] kcp Write error: %v", err)
 	}
 	return n, err
 }
 
-// watchClosed memantau satu layer dan mencatat saat layer itu tertutup.
 func watchClosed(name string, closed func() bool) {
 	t := time.NewTicker(watchInterval)
 	defer t.Stop()
@@ -174,24 +232,11 @@ func watchClosed(name string, closed func() bool) {
 	}
 }
 
-// configureKCP menyamakan parameter KCP dengan dnstt-client dan dioptimalkan untuk jaringan seluler.
 func configureKCP(c *kcp.UDPSession, mtu int) error {
 	c.SetStreamMode(true)
-
-	// OPTIMASI JARINGAN SELULER:
-	// - nodelay = 1 (aktifkan mode fast retransmit)
-	// - interval = 10ms (update clock KCP cepat)
-	// - resend = 2 (trigger fast retransmit setelah 2x duplicate ACK)
-	// - nc = 1 (non-congestion control agar throughput stabil)
 	c.SetNoDelay(1, 10, 2, 1)
-
-	// REKOMENDASI TAHAN BANTING SELULER:
-	// - Send Window (32): Melindungi resolver DNS dari rate-limiting query upstream.
-	// - Receive Window (128): Menampung jitter & paket out-of-order akibat latensi seluler yang melompat.
 	c.SetWindowSize(64, 128)
-	// c.SetWindowSize(64, 512)
 
-	// Batasi MTU maksimal 470 byte untuk mencegah fragmentasi paket IP di BTS seluler.
 	if mtu > 470 {
 		mtu = 470
 	}
@@ -202,12 +247,10 @@ func configureKCP(c *kcp.UDPSession, mtu int) error {
 	return nil
 }
 
-// mtuFor menghitung ukuran payload per paket, sama dengan dnstt-client.
 func mtuFor(domain string) int {
 	return nameCapacity(domain) - 8 - 1 - numPadding - 1
 }
 
-// nameCapacity: jumlah byte data yang muat di nama DNS setelah domain.
 func nameCapacity(domain string) int {
 	capacity := 255 - 1
 	for _, label := range strings.Split(domain, ".") {
@@ -231,12 +274,12 @@ func normalizeResolver(addr string) string {
 	return addr
 }
 
-// streamConn membungkus stream smux menjadi net.Conn untuk SSH.
 type streamConn struct {
 	stream  *smux.Stream
 	sess    *smux.Session
 	kcpConn *kcp.UDPSession
 	pconn   net.PacketConn
+	udpConn *net.UDPConn
 	local   net.Addr
 	remote  net.Addr
 }
@@ -245,11 +288,14 @@ func (c *streamConn) Read(b []byte) (int, error)  { return c.stream.Read(b) }
 func (c *streamConn) Write(b []byte) (int, error) { return c.stream.Write(b) }
 
 func (c *streamConn) Close() error {
-	// qdebug.Printf("[SLOWDNS DEBUG] streamConn.Close dipanggil")
-	c.stream.Close()
-	c.sess.Close()
-	c.kcpConn.Close()
-	return c.pconn.Close()
+	_ = c.stream.Close()
+	_ = c.sess.Close()
+	_ = c.kcpConn.Close()
+	err := c.pconn.Close()
+	if c.udpConn != nil {
+		_ = c.udpConn.Close()
+	}
+	return err
 }
 
 func (c *streamConn) LocalAddr() net.Addr  { return c.local }

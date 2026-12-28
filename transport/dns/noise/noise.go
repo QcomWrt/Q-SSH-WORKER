@@ -52,11 +52,10 @@ func writeMessage(w io.Writer, msg []byte) error {
 	if int(length) != len(msg) {
 		panic(len(msg))
 	}
-	err := binary.Write(w, binary.BigEndian, length)
-	if err != nil {
-		return err
-	}
-	_, err = w.Write(msg)
+	buf := make([]byte, 2+len(msg))
+	binary.BigEndian.PutUint16(buf[:2], length)
+	copy(buf[2:], msg)
+	_, err := w.Write(buf)
 	return err
 }
 
